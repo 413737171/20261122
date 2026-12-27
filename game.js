@@ -41,8 +41,18 @@ const questions = loadGameQuestions().filter((question) => (
 ));
 const gameContent = document.getElementById("gameContent");
 const gameStatus = document.getElementById("gameStatus");
+let gameChannel = null;
 let questionIndex = 0;
 let answers = [];
+const weeklyStorageKey = "greenbud-weekly-actions-v1";
+
+if ("BroadcastChannel" in window) {
+  try {
+    gameChannel = new BroadcastChannel("greenbud-game");
+  } catch (error) {
+    console.error("Could not open the game-to-chat channel.", error);
+  }
+}
 
 function makeElement(tag, className, text) {
   const element = document.createElement(tag);
@@ -166,23 +176,24 @@ function renderFeedback(question, answer) {
   explainCard.appendChild(explainContent);
 
   let askButton = null;
-  if (!answer.categoryCorrect) {
+  if (!answer.categoryCorrect || !answer.actionCorrect) {
     askButton = makeElement("button", "game-secondary", "問問綠芽");
     askButton.type = "button";
     askButton.addEventListener("click", () => {
-      if (!window.opener || window.opener.closed) {
-        gameStatus.textContent = "請從綠芽聊天開啟遊戲，才能把這題帶回去詢問。";
-        return;
-      }
-      window.opener.postMessage({
+      const message = {
         type: "green-sorting-game-question",
         question: {
           item: answer.item,
           selectedCategory: answer.selectedCategory,
           correctCategory: answer.correctCategory,
+          selectedAction: answer.selectedAction,
+          correctAction: answer.correctAction,
         },
-      }, window.location.origin);
-      gameStatus.textContent = "題目和你的選擇已帶回綠芽，可以切回聊天看解答。";
+      };
+      const sent = sendGameMessageToChat(message);
+      gameStatus.textContent = sent
+        ? "題目和你的選擇已帶回綠芽，可以切回聊天看解答。"
+        : "無法連回綠芽聊天，請從聊天頁重新開啟遊戲後再試。";
     });
   }
 
@@ -211,16 +222,96 @@ function scoreTitle(score, total) {
   return "永續探索新芽";
 }
 
-function sendResultToChat(result) {
+function sendGameMessageToChat(message) {
   if (window.opener && !window.opener.closed) {
-    window.opener.postMessage(
-      { type: "green-sorting-game-result", result },
-      window.location.origin,
-    );
+    try {
+      window.opener.postMessage(message, window.location.origin);
+      return true;
+    } catch (error) {
+      console.error("Could not send the game result to its opener.", error);
+    }
+  }
+  if (gameChannel) {
+    gameChannel.postMessage(message);
+    return true;
+  }
+  return false;
+}
+
+function sendResultToChat(result) {
+  if (sendGameMessageToChat({ type: "green-sorting-game-result", result })) {
     gameStatus.textContent = "成績和錯題提示已送回聊天，可以切回綠芽看看。";
   } else {
     gameStatus.textContent = "本輪成績已整理完成；從聊天開啟遊戲即可把結果傳回綠芽。";
   }
+}
+
+function currentWeekKey() {
+  const monday = new Date();
+  monday.setHours(0, 0, 0, 0);
+  monday.setDate(monday.getDate() - ((monday.getDay() + 6) % 7));
+  return `${monday.getFullYear()}-${String(monday.getMonth() + 1).padStart(2, "0")}-${String(monday.getDate()).padStart(2, "0")}`;
+}
+
+function saveWeeklyAction(task) {
+  let data;
+  try {
+    const serialized = window.localStorage.getItem(weeklyStorageKey);
+    data = serialized ? JSON.parse(serialized) : {};
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new TypeError("Weekly action data must be an object.");
+    }
+    Object.values(data).forEach((entries) => {
+      if (!Array.isArray(entries) || entries.some((entry) => (
+        !entry || typeof entry.task !== "string" || typeof entry.date !== "string"
+      ))) {
+        throw new TypeError("Weekly action data contains an invalid entry.");
+      }
+    });
+  } catch (error) {
+    console.error("Could not read weekly action progress.", error);
+    gameStatus.textContent = "本週進度無法讀取，請檢查瀏覽器儲存空間。";
+    return false;
+  }
+
+  const weekKey = currentWeekKey();
+  const entries = data[weekKey] || [];
+  if (entries.some((entry) => entry.task === task)) {
+    gameStatus.textContent = "這個微任務已經加入本週進度囉。";
+    return true;
+  }
+  entries.push({
+    task,
+    date: new Date().toLocaleDateString("zh-TW", { month: "numeric", day: "numeric" }),
+  });
+  data[weekKey] = entries;
+
+  try {
+    window.localStorage.setItem(weeklyStorageKey, JSON.stringify(data));
+  } catch (error) {
+    console.error("Could not save weekly action progress.", error);
+    gameStatus.textContent = "本週進度無法儲存，請檢查瀏覽器儲存空間。";
+    return false;
+  }
+  gameStatus.textContent = "今日微任務已寫入本週進度！";
+  return true;
+}
+
+function createMicrotaskCard(task) {
+  const card = makeElement("section", "result-microtask");
+  card.append(
+    makeElement("strong", "", "今日 1 個微任務"),
+    makeElement("p", "", task),
+  );
+  const saveButton = makeElement("button", "game-secondary", "一鍵寫入本週進度");
+  saveButton.type = "button";
+  saveButton.addEventListener("click", () => {
+    if (!saveWeeklyAction(task)) return;
+    saveButton.disabled = true;
+    saveButton.textContent = "已加入本週進度";
+  });
+  card.appendChild(saveButton);
+  return card;
 }
 
 function renderResults() {
@@ -232,6 +323,9 @@ function renderResults() {
   const total = questions.length * 2;
   const correctAnswers = answers.filter((answer) => answer.categoryCorrect && answer.actionCorrect);
   const wrongAnswers = answers.filter((answer) => !answer.categoryCorrect || !answer.actionCorrect);
+  const microtask = wrongAnswers.length
+    ? `再練習一次「${wrongAnswers[0].item}」的分類：${wrongAnswers[0].tip}`
+    : `完成一個日常小行動：${answers[0].correctAction}`;
 
   const title = makeElement("p", "question-label", "本輪挑戰完成");
   const heading = makeElement("h2", "question-title", "謝謝你一起練習分類與減碳");
@@ -256,7 +350,7 @@ function renderResults() {
   chatLink.href = "index.html";
   chatLink.classList.add("game-link-button");
   actionRow.append(retry, chatLink);
-  gameContent.append(title, heading, scoreNumber, rank, summary);
+  gameContent.append(title, heading, scoreNumber, rank, summary, createMicrotaskCard(microtask));
 
   if (wrongAnswers.length) {
     const reviewHeading = makeElement("h3", "review-heading", "本輪小提醒");

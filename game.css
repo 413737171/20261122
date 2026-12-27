@@ -237,6 +237,29 @@ input:focus-visible {
   background: #eff4e9;
 }
 
+.result-microtask {
+  margin-top: 18px;
+  padding: 16px;
+  border: 1px solid #cbdabf;
+  border-radius: 16px;
+  background: #f2f6ea;
+}
+
+.result-microtask strong {
+  display: block;
+  color: #234f3d;
+}
+
+.result-microtask p {
+  margin: 7px 0 0;
+  color: #405047;
+  line-height: 1.7;
+}
+
+.result-microtask .game-secondary {
+  margin-top: 12px;
+}
+
 .game-feedback.is-correct {
   background: #edf5e6;
 }

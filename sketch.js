@@ -610,6 +610,7 @@ const geminiEndpoint = document.querySelector('meta[name="greenbud-gemini-endpoi
   || "/api/gemini";
 const preferenceStorageKey = "greenbud-accessibility";
 const weeklyStorageKey = "greenbud-weekly-actions-v1";
+let gameChannel = null;
 
 let autoSpeak = false;
 let textSize = 0;
@@ -1244,7 +1245,8 @@ function isValidGameQuestionMessage(data) {
     && question.item.length <= 120
     && ["可回收物", "一般垃圾", "廚餘"].includes(question.selectedCategory)
     && ["可回收物", "一般垃圾", "廚餘"].includes(question.correctCategory)
-    && question.selectedCategory !== question.correctCategory;
+    && (question.selectedAction === undefined || typeof question.selectedAction === "string")
+    && (question.correctAction === undefined || typeof question.correctAction === "string");
 }
 
 function currentWeekKey() {
@@ -1460,21 +1462,48 @@ function handleAction(button) {
 
 document.getElementById("enterGame").addEventListener("click", () => launchGame());
 
-window.addEventListener("message", (event) => {
-  if (event.origin !== window.location.origin || event.source === window) return;
-  if (isValidGameQuestionMessage(event.data)) {
-    const { item, selectedCategory, correctCategory } = event.data.question;
-    const question = `分類遊戲請教：「${item}」。我選「${selectedCategory}」，正確分類是「${correctCategory}」，為什麼？`;
+function handleGameMessage(data) {
+  if (isValidGameQuestionMessage(data)) {
+    const {
+      item,
+      selectedCategory,
+      correctCategory,
+      selectedAction,
+      correctAction,
+    } = data.question;
+    const actionContext = selectedAction && correctAction && selectedAction !== correctAction
+      ? `我配對「${selectedAction}」，正確行動是「${correctAction}」。`
+      : "";
+    const question = `分類遊戲請教：「${item}」。我選「${selectedCategory}」，正確分類是「${correctCategory}」。${actionContext}為什麼？`;
     askGreenBud(question, null, 0);
     return;
   }
-  if (!isValidGameResultMessage(event.data)) return;
+  if (!isValidGameResultMessage(data)) return;
 
   gameInvite.hidden = true;
   gameStatus.textContent = "遊戲成績回來囉，綠芽已整理好鼓勵和錯題提示。";
-  addAssistantMessage(createGameResultReply(event.data.result));
+  addAssistantMessage(createGameResultReply(data.result));
   updateWeeklyUI();
+}
+
+window.addEventListener("message", (event) => {
+  if (event.origin !== window.location.origin || event.source === window) return;
+  handleGameMessage(event.data);
 });
+
+window.addEventListener("storage", (event) => {
+  if (event.key === weeklyStorageKey) updateWeeklyUI();
+});
+
+if ("BroadcastChannel" in window) {
+  try {
+    gameChannel = new BroadcastChannel("greenbud-game");
+    gameChannel.addEventListener("message", (event) => handleGameMessage(event.data));
+  } catch (error) {
+    console.error("Could not open the game-to-chat channel.", error);
+    gameStatus.textContent = "遊戲跨分頁連線無法啟動，請重新整理後再試。";
+  }
+}
 
 function setVoiceStatus(text, state) {
   const inferredState = state || (
