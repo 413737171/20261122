@@ -3,6 +3,14 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#234f3d" />
+    <meta name="description" content="免下載 App，3 秒解惑回收與減碳。讓綠芽陪你把永續生活變簡單。" />
+    <meta name="greenbud-gemini-endpoint" content="/api/gemini" />
+    <meta property="og:type" content="website" />
+    <meta property="og:locale" content="zh_TW" />
+    <meta property="og:site_name" content="綠芽 — 永續生活小顧問" />
+    <meta property="og:title" content="綠芽 — 免下載 App，3 秒解惑回收與減碳" />
+    <meta property="og:description" content="垃圾分類、日常減碳和綠色小行動，隨時問問綠芽。" />
     <title>綠芽 — 永續生活小顧問</title>
     <link rel="stylesheet" type="text/css" href="style.css" />
   </head>
@@ -25,19 +33,23 @@
         <section class="welcome-card">
           <span class="eyebrow">今日小目標</span>
           <h1>今天也為地球<br />做一點小改變 🌿</h1>
-          <p>不用一次做到完美，選一件輕鬆又持續的事就很好。</p>
+          <p>免下載 App、3 秒解惑回收與減碳。選一件輕鬆又持續的小事就很好。</p>
+          <div class="share-tools">
+            <button type="button" class="share-button" id="copyLink">複製分享連結</button>
+            <span id="shareStatus" role="status" aria-live="polite">加入主畫面／加入書籤，回來更方便。</span>
+          </div>
         </section>
 
-        <div class="week-progress">
+        <button class="week-progress" id="openWeekly" type="button" aria-haspopup="dialog">
           <div class="progress-heading">
             <span>本週綠色行動</span>
-            <strong>3 / 5</strong>
+            <strong id="weeklyProgressCount">0 個行動</strong>
           </div>
-          <div class="progress-track" aria-label="本週完成 3 項，共 5 項">
-            <span></span>
+          <div class="progress-track" aria-hidden="true">
+            <span id="weeklyProgressBar"></span>
           </div>
-          <p>你已經完成三個小行動！</p>
-        </div>
+          <p id="weeklyProgressHint">看看本週行動紀錄與徽章</p>
+        </button>
       </aside>
 
       <section class="chat-panel" aria-label="與綠芽對話">
@@ -55,7 +67,12 @@
             <button type="button" id="fontLarger" aria-label="放大文字" title="放大文字">A＋</button>
             <button type="button" id="contrastToggle" aria-label="切換高對比模式" aria-pressed="false" title="高對比">◐</button>
             <button type="button" id="autoSpeakToggle" aria-label="切換自動朗讀回覆" aria-pressed="false" title="自動朗讀">🔊</button>
+            <button type="button" id="stopSpeaking" aria-label="停止朗讀" title="停止朗讀">■</button>
+            <button type="button" id="openWeeklyHeader" aria-label="查看本週行動紀錄與徽章" title="本週紀錄">週</button>
+            <button type="button" id="copyLinkHeader" aria-label="複製分享連結" title="複製分享連結">↗</button>
           </div>
+          <span class="sr-only" id="accessibilityStatus" role="status" aria-live="polite"></span>
+          <span class="sr-only" id="shareHeaderStatus" role="status" aria-live="polite"></span>
         </header>
 
         <div class="chat-messages" id="chatMessages" role="log" aria-label="聊天訊息" aria-live="polite" aria-relevant="additions text">
@@ -109,17 +126,40 @@
             <button class="voice-button" type="button" id="voiceInput" aria-label="按住說話，鍵盤可按 Enter 開關語音" title="按住說話">
               <span aria-hidden="true">🎙</span>
             </button>
-          <input id="messageInput" name="message" type="text" placeholder="輸入你的問題..." autocomplete="off" />
-          <button class="send-button" type="submit" aria-label="送出訊息">
-            <span aria-hidden="true">➤</span>
-          </button>
+            <input id="messageInput" name="message" type="text" placeholder="輸入你的問題..." autocomplete="off" />
+            <button class="send-button" type="submit" aria-label="送出訊息">
+              <span aria-hidden="true">➤</span>
+            </button>
           </div>
-          <div class="voice-status" id="voiceStatus" role="status" aria-live="polite">
-            按住麥克風說話；聚焦後按 Enter 開關語音
+          <div class="scenario-prompts" role="group" aria-label="外食／倒垃圾快問">
+            <span>外食／倒垃圾快問</span>
+            <button type="button" data-prompt="油膩紙盒怎麼分類？">油膩紙盒</button>
+            <button type="button" data-prompt="飲料封膜怎麼分類？">飲料封膜</button>
+            <button type="button" data-prompt="冷氣幾度比較合適？">冷氣度數</button>
           </div>
+          <div class="voice-status" id="voiceStatus" data-state="idle" role="status" aria-live="polite">
+            待機｜按住麥克風說話；聚焦後按 Enter 開關語音
+          </div>
+          <p class="install-prompt">免下載 App；可加入主畫面／書籤，下次回來更方便。</p>
         </form>
       </section>
     </main>
+
+    <dialog class="weekly-drawer" id="weeklyDrawer" aria-labelledby="weeklyTitle">
+      <div class="weekly-drawer-header">
+        <div>
+          <p class="eyebrow">持續與回訪</p>
+          <h2 id="weeklyTitle">本週行動紀錄／徽章</h2>
+        </div>
+        <button type="button" class="drawer-close" id="closeWeekly" aria-label="關閉本週紀錄">×</button>
+      </div>
+      <p class="weekly-summary" id="weeklySummary">完成一個小行動，就為本週多添一片綠葉。</p>
+      <div class="weekly-badges" id="weeklyBadges" aria-label="本週徽章"></div>
+      <ol class="weekly-list" id="weeklyList"></ol>
+      <p class="weekly-empty" id="weeklyEmpty">還沒有本週行動，完成一個今日微任務就能開始累積。</p>
+      <button type="button" class="copy-week-button" id="copyWeek">複製本週減碳小卡</button>
+      <p class="weekly-status" id="weeklyStatus" role="status" aria-live="polite"></p>
+    </dialog>
 
     <script src="sketch.js"></script>
   </body>

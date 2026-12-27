@@ -165,6 +165,27 @@ function renderFeedback(question, answer) {
   );
   explainCard.appendChild(explainContent);
 
+  let askButton = null;
+  if (!answer.categoryCorrect) {
+    askButton = makeElement("button", "game-secondary", "問問綠芽");
+    askButton.type = "button";
+    askButton.addEventListener("click", () => {
+      if (!window.opener || window.opener.closed) {
+        gameStatus.textContent = "請從綠芽聊天開啟遊戲，才能把這題帶回去詢問。";
+        return;
+      }
+      window.opener.postMessage({
+        type: "green-sorting-game-question",
+        question: {
+          item: answer.item,
+          selectedCategory: answer.selectedCategory,
+          correctCategory: answer.correctCategory,
+        },
+      }, window.location.origin);
+      gameStatus.textContent = "題目和你的選擇已帶回綠芽，可以切回聊天看解答。";
+    });
+  }
+
   const next = makeElement(
     "button",
     "game-primary",
@@ -177,7 +198,9 @@ function renderFeedback(question, answer) {
     else renderResults();
   });
 
-  gameContent.append(feedback, explainCard, next);
+  gameContent.append(feedback, explainCard);
+  if (askButton) gameContent.appendChild(askButton);
+  gameContent.appendChild(next);
   gameStatus.textContent = "解說卡已更新，可以看完後繼續。";
 }
 

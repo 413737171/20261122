@@ -2,6 +2,59 @@ function infographic(label, title, description, type = "infographic") {
   return { type, label, title, description };
 }
 
+function createAnswerBubble(response) {
+  const bubble = makeElement("div", "bubble bubble-rich");
+  const fullText = String(response.text || "").trim();
+  const sentences = fullText.match(/[^。！？!?]+[。！？!?]?/gu)?.map((part) => part.trim()).filter(Boolean) || [];
+  const conclusion = response.conclusion || sentences[0] || fullText;
+  bubble.appendChild(makeElement("p", "answer-conclusion", conclusion));
+
+  const steps = Array.isArray(response.steps)
+    ? response.steps.slice(0, 3)
+    : sentences.slice(1, 4);
+  if (steps.length) {
+    const list = makeElement("ol", "answer-steps");
+    steps.forEach((step) => list.appendChild(makeElement("li", "", step)));
+    bubble.appendChild(list);
+  }
+
+  const details = makeElement("details", "answer-details");
+  details.appendChild(makeElement("summary", "", "碳排換算與回收依據"));
+  const carbonText = response.carbonDetails
+    || "本回覆未提供可核對的碳排係數或換算數字，避免以估算值冒充精確結果。";
+  details.appendChild(makeElement("p", "", carbonText));
+  const references = Array.isArray(response.references) ? response.references : [];
+  if (references.length) {
+    details.appendChild(makeElement("p", "", "本機知識庫依據："));
+    const referenceList = makeElement("ul");
+    references.slice(0, 3).forEach((reference) => {
+      referenceList.appendChild(makeElement("li", "", reference.title));
+    });
+    details.appendChild(referenceList);
+  }
+  if (sentences.length > steps.length + 1) {
+    details.appendChild(makeElement("p", "", sentences.slice(steps.length + 1).join(" ")));
+  }
+  if (response.details) details.appendChild(makeElement("p", "", response.details));
+  if (response.fallbackNotice) details.appendChild(makeElement("p", "", response.fallbackNotice));
+  bubble.appendChild(details);
+  return bubble;
+}
+
+function createMicrotaskCard(task) {
+  const card = makeElement("section", "microtask-card");
+  card.append(
+    makeElement("strong", "", "今日 1 個微任務"),
+    makeElement("p", "", task),
+  );
+  const button = makeElement("button", "", "一鍵加入本週進度");
+  button.type = "button";
+  button.dataset.actionType = "weekly_task";
+  button.dataset.actionValue = task;
+  card.appendChild(button);
+  return card;
+}
+
 function advice(text, question, followUpTopic, actions, media) {
   return {
     text: `${text} ${question}`,
@@ -553,6 +606,10 @@ const autoSpeakToggle = document.getElementById("autoSpeakToggle");
 const gameStatus = document.getElementById("gameStatus");
 const gameInvite = document.getElementById("gameInvite");
 const speechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+const geminiEndpoint = document.querySelector('meta[name="greenbud-gemini-endpoint"]')?.content.trim()
+  || "/api/gemini";
+const preferenceStorageKey = "greenbud-accessibility";
+const weeklyStorageKey = "greenbud-weekly-actions-v1";
 
 let autoSpeak = false;
 let textSize = 0;
@@ -564,6 +621,12 @@ let voiceConfidence = null;
 let voiceHadError = false;
 let pendingQuestionTopic = null;
 const gameKnowledgeStorageKey = "greenbud-game-questions";
+const speechStates = {
+  idle: "待機",
+  listening: "聆聽中",
+  complete: "辨識完成",
+  retry: "重試",
+};
 
 function timeNow() {
   return new Date().toLocaleTimeString("zh-TW", {
@@ -665,9 +728,10 @@ function addAssistantMessage(reply) {
   avatar.innerHTML = '<span class="mini-leaf mini-leaf-left"></span><span class="mini-leaf mini-leaf-right"></span>';
 
   const stack = makeElement("div", "message-stack");
-  const bubble = makeElement("div", "bubble", response.text);
+  const bubble = createAnswerBubble(response);
   const time = makeElement("time", "", timeNow());
   stack.appendChild(bubble);
+  if (response.microtask) stack.appendChild(createMicrotaskCard(response.microtask));
   if (response.mediaCards?.length) {
     response.mediaCards.forEach((media) => stack.appendChild(createMediaCard(media)));
   }
@@ -1004,10 +1068,14 @@ function retrieveFromKnowledgeBase(query, limit = 3) {
   const exactId = KNOWLEDGE_BASE.find((doc) => text.includes(doc.id.toLowerCase()));
   return KNOWLEDGE_BASE
     .map((doc) => {
-      const score = doc.keywords.reduce(
+      const keywordScore = doc.keywords.reduce(
         (total, keyword) => total + (text.includes(keyword.toLowerCase()) ? keyword.length + 2 : 0),
         0,
-      ) + (doc === exactId ? 100 : 0);
+      );
+      const gameScore = (doc.game || []).reduce((total, question) => {
+        return total + (text.includes(question.item.toLowerCase()) ? 20 : 0);
+      }, 0);
+      const score = keywordScore + gameScore + (doc === exactId ? 100 : 0);
       return { doc, score };
     })
     .filter((match) => match.score > 0)
@@ -1016,7 +1084,7 @@ function retrieveFromKnowledgeBase(query, limit = 3) {
     .map((match) => match.doc);
 }
 
-function withKnowledgeAssets(reply, references, text, tts) {
+function withKnowledgeAssets(reply, references, text, tts, fallbackNotice = "") {
   const cards = [
     ...(reply.mediaCards || []),
     ...(references.length
@@ -1033,13 +1101,48 @@ function withKnowledgeAssets(reply, references, text, tts) {
     ...replyWithoutMedia,
     text,
     tts,
+    references: references.map(({ title }) => ({ title })),
+    fallbackNotice,
     actions: reply.actions || references[0]?.actions,
     mediaCards: uniqueCards,
   };
 }
 
-function getReply(text, selectedDoc = null) {
-  const references = selectedDoc ? [selectedDoc] : retrieveFromKnowledgeBase(text);
+async function askGeminiWithContext(query, references) {
+  const endpoint = new URL(geminiEndpoint, window.location.href);
+  if (endpoint.origin !== window.location.origin) {
+    throw new Error("Gemini API must be reached through a same-origin server endpoint.");
+  }
+
+  const response = await window.fetch(endpoint.href, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      query,
+      context: references.slice(0, 3).map((doc) => ({
+        title: doc.title,
+        content: doc.content,
+        source: doc.title,
+      })),
+      instructions: "請只依據提供的知識回答。以一句結論開頭，接著最多列三個步驟；不可捏造碳排數字，回收分類需提醒依所在地公告。",
+    }),
+  });
+  if (!response.ok) throw new Error(`Gemini API returned HTTP ${response.status}.`);
+
+  const payload = await response.json();
+  const answer = payload.text
+    || payload.answer
+    || payload.candidates?.[0]?.content?.parts?.map((part) => part.text || "").join("\n");
+  if (typeof answer !== "string" || !answer.trim()) {
+    throw new Error("Gemini API response did not contain an answer.");
+  }
+  return answer.trim();
+}
+
+async function getReply(text, selectedDoc = null) {
+  const references = selectedDoc
+    ? [selectedDoc, ...retrieveFromKnowledgeBase(text, 3).filter((doc) => doc !== selectedDoc)].slice(0, 3)
+    : retrieveFromKnowledgeBase(text, 3);
   const localReply = selectedDoc
     ? {
       text: selectedDoc.content,
@@ -1051,18 +1154,29 @@ function getReply(text, selectedDoc = null) {
   if (!references.length) return localReply;
 
   const document = references[0];
+  let answer = localReply.text || document.content;
+  let spokenAnswer = localReply.tts || document.tts;
+  let fallbackNotice = "";
+  try {
+    answer = await askGeminiWithContext(text, references);
+    spokenAnswer = answer;
+  } catch (error) {
+    console.warn("Gemini answer unavailable; using the local knowledge-base reply.", error);
+    fallbackNotice = "Gemini 目前無法連線，這次改用本機知識庫備援回覆。";
+  }
   return withKnowledgeAssets(
     localReply,
     references,
-    localReply.text || document.content,
-    localReply.tts || (selectedDoc ? selectedDoc.tts : document.tts),
+    answer,
+    spokenAnswer,
+    fallbackNotice,
   );
 }
 
 function askGreenBud(text, selectedDoc = null, delay = 240) {
   addUserMessage(text);
   window.setTimeout(() => {
-    addAssistantMessage(getReply(text, selectedDoc));
+    getReply(text, selectedDoc).then(addAssistantMessage);
   }, delay);
 }
 
@@ -1122,6 +1236,150 @@ function isValidGameResultMessage(data) {
   ));
 }
 
+function isValidGameQuestionMessage(data) {
+  const question = data?.question;
+  return data?.type === "green-sorting-game-question"
+    && question
+    && typeof question.item === "string"
+    && question.item.length <= 120
+    && ["可回收物", "一般垃圾", "廚餘"].includes(question.selectedCategory)
+    && ["可回收物", "一般垃圾", "廚餘"].includes(question.correctCategory)
+    && question.selectedCategory !== question.correctCategory;
+}
+
+function currentWeekKey() {
+  const monday = new Date();
+  monday.setHours(0, 0, 0, 0);
+  monday.setDate(monday.getDate() - ((monday.getDay() + 6) % 7));
+  return `${monday.getFullYear()}-${String(monday.getMonth() + 1).padStart(2, "0")}-${String(monday.getDate()).padStart(2, "0")}`;
+}
+
+function readWeeklyData() {
+  try {
+    const serialized = window.localStorage.getItem(weeklyStorageKey);
+    if (!serialized) return {};
+    const data = JSON.parse(serialized);
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      throw new TypeError("Weekly action data must be an object.");
+    }
+    Object.values(data).forEach((entries) => {
+      if (!Array.isArray(entries) || entries.some((entry) => (
+        !entry
+        || typeof entry.task !== "string"
+        || typeof entry.date !== "string"
+      ))) {
+        throw new TypeError("Weekly action data contains an invalid entry.");
+      }
+    });
+    return data;
+  } catch (error) {
+    console.error("Could not read weekly action progress.", error);
+    document.getElementById("weeklyStatus").textContent = "本週紀錄無法讀取，請檢查瀏覽器儲存空間。";
+    return null;
+  }
+}
+
+function getCurrentWeekEntries(data = readWeeklyData()) {
+  return data ? (data[currentWeekKey()] || []) : [];
+}
+
+function weeklyBadges(count) {
+  const badges = [];
+  if (count >= 1) badges.push("🌱 微行動萌芽");
+  if (count >= 3) badges.push("🌿 三步同行");
+  if (count >= 5) badges.push("🌳 本週綠芽達人");
+  return badges;
+}
+
+function updateWeeklyUI() {
+  const data = readWeeklyData();
+  const entries = getCurrentWeekEntries(data);
+  const count = entries.length;
+  const progressCount = document.getElementById("weeklyProgressCount");
+  const progressBar = document.getElementById("weeklyProgressBar");
+  const progressHint = document.getElementById("weeklyProgressHint");
+  const list = document.getElementById("weeklyList");
+  const empty = document.getElementById("weeklyEmpty");
+  const badges = document.getElementById("weeklyBadges");
+
+  progressCount.textContent = `${count} 個行動`;
+  progressBar.style.width = `${Math.min(100, count * 20)}%`;
+  progressHint.textContent = count ? `已累積 ${count} 個小行動，繼續保持！` : "看看本週行動紀錄與徽章";
+  list.replaceChildren();
+  entries.slice().reverse().forEach((entry) => {
+    const item = makeElement("li", "", entry.task);
+    item.appendChild(makeElement("time", "weekly-date", entry.date));
+    list.appendChild(item);
+  });
+  empty.hidden = count > 0;
+  badges.replaceChildren();
+  weeklyBadges(count).forEach((badge) => badges.appendChild(makeElement("span", "weekly-badge", badge)));
+  document.getElementById("weeklySummary").textContent = count
+    ? `本週完成 ${count} 個微任務，持續累積可解鎖更多徽章。`
+    : "完成一個小行動，就為本週多添一片綠葉。";
+}
+
+function addWeeklyAction(task) {
+  const normalizedTask = task.trim();
+  if (!normalizedTask) return false;
+  const data = readWeeklyData();
+  if (!data) return false;
+
+  const key = currentWeekKey();
+  const entries = data[key] || [];
+  if (entries.some((entry) => entry.task === normalizedTask)) {
+    document.getElementById("weeklyStatus").textContent = "這個微任務已在本週紀錄裡囉。";
+    return true;
+  }
+  entries.push({
+    task: normalizedTask,
+    date: new Date().toLocaleDateString("zh-TW", { month: "numeric", day: "numeric" }),
+  });
+  data[key] = entries;
+
+  try {
+    window.localStorage.setItem(weeklyStorageKey, JSON.stringify(data));
+  } catch (error) {
+    console.error("Could not save weekly action progress.", error);
+    document.getElementById("weeklyStatus").textContent = "本週紀錄無法儲存，請檢查瀏覽器儲存空間。";
+    return false;
+  }
+  updateWeeklyUI();
+  document.getElementById("weeklyStatus").textContent = "已加入本週進度！";
+  return true;
+}
+
+function copyText(text) {
+  const fallbackCopy = () => {
+    const temporaryInput = makeElement("textarea");
+    temporaryInput.value = text;
+    temporaryInput.setAttribute("readonly", "");
+    temporaryInput.style.position = "fixed";
+    temporaryInput.style.opacity = "0";
+    document.body.appendChild(temporaryInput);
+    temporaryInput.select();
+    const copied = document.execCommand("copy");
+    temporaryInput.remove();
+    return copied ? Promise.resolve() : Promise.reject(new Error("Clipboard copy was denied."));
+  };
+  if (!navigator.clipboard?.writeText) return fallbackCopy();
+  return navigator.clipboard.writeText(text).catch((error) => {
+    console.warn("Clipboard API unavailable; trying the browser copy fallback.", error);
+    return fallbackCopy();
+  });
+}
+
+function weeklyCardText() {
+  const data = readWeeklyData();
+  if (!data) return "";
+  const entries = getCurrentWeekEntries(data);
+  const tasks = entries.length
+    ? entries.map((entry) => `• ${entry.task}`).join("\n")
+    : "• 還沒有完成的微任務";
+  const badges = weeklyBadges(entries.length);
+  return `綠芽｜本週減碳小卡 🌿\n本週完成 ${entries.length} 個微任務\n${tasks}\n${badges.length ? `徽章：${badges.join("、")}` : "徽章：持續行動中"}\n實際減碳量依行動與情境而異，本小卡不估算碳排數字。`;
+}
+
 function createGameResultReply(result) {
   const ratio = result.score / result.total;
   const title = ratio >= 0.9
@@ -1133,6 +1391,9 @@ function createGameResultReply(result) {
     (answer) => !answer.categoryCorrect || !answer.actionCorrect,
   );
   const correctCount = result.answers.length - incorrect.length;
+  const microtask = incorrect.length
+    ? `再練習一次「${incorrect[0].item}」的分類：${incorrect[0].tip}`
+    : `完成一個日常小行動：${result.answers[0].correctAction}`;
   const text = incorrect.length
     ? `謝謝你完成挑戰！你得到${result.score}分，稱號是「${title}」。我把${incorrect.length}題的小撇步整理在下方。你想再挑戰進階題，還是看看日常減碳？`
     : `太棒了！你得到${result.score}分，稱號是「${title}」，${correctCount}題都配對成功。你想再挑戰進階題，還是看看日常減碳？`;
@@ -1156,6 +1417,7 @@ function createGameResultReply(result) {
 
   return {
     text,
+    microtask,
     mediaCards,
     actions: [
       { type: "game", value: "advanced", label: "再挑戰進階題" },
@@ -1168,6 +1430,14 @@ function handleAction(button) {
   const actionType = button.dataset.actionType;
   const actionValue = button.dataset.actionValue;
   const label = button.textContent;
+
+  if (actionType === "weekly_task") {
+    if (addWeeklyAction(actionValue || "")) {
+      button.disabled = true;
+      button.textContent = "已加入本週進度";
+    }
+    return;
+  }
 
   if (actionType === "game") {
     addUserMessage(label);
@@ -1192,15 +1462,29 @@ document.getElementById("enterGame").addEventListener("click", () => launchGame(
 
 window.addEventListener("message", (event) => {
   if (event.origin !== window.location.origin || event.source === window) return;
+  if (isValidGameQuestionMessage(event.data)) {
+    const { item, selectedCategory, correctCategory } = event.data.question;
+    const question = `分類遊戲請教：「${item}」。我選「${selectedCategory}」，正確分類是「${correctCategory}」，為什麼？`;
+    askGreenBud(question, null, 0);
+    return;
+  }
   if (!isValidGameResultMessage(event.data)) return;
 
   gameInvite.hidden = true;
   gameStatus.textContent = "遊戲成績回來囉，綠芽已整理好鼓勵和錯題提示。";
   addAssistantMessage(createGameResultReply(event.data.result));
+  updateWeeklyUI();
 });
 
-function setVoiceStatus(text) {
-  voiceStatus.textContent = text;
+function setVoiceStatus(text, state) {
+  const inferredState = state || (
+    /聆聽|正在辨識/.test(text) ? "listening"
+      : /辨識完成|已轉成文字|語音已轉成文字/.test(text) ? "complete"
+        : /不支援|無法|未獲得|沒有聽到|不太清楚|再試一次|檢查/.test(text) ? "retry"
+          : "idle"
+  );
+  voiceStatus.dataset.state = inferredState;
+  voiceStatus.textContent = `${speechStates[inferredState]}｜${text}`;
 }
 
 function updateVoiceButton() {
@@ -1211,7 +1495,7 @@ function updateVoiceButton() {
 
 function startVoiceInput() {
   if (!recognition) {
-    setVoiceStatus("此瀏覽器不支援語音輸入，請直接打字。");
+    setVoiceStatus("此瀏覽器不支援語音輸入，請直接打字。", "retry");
     return;
   }
   if (listening) return;
@@ -1224,13 +1508,14 @@ function startVoiceInput() {
     recognition.start();
     listening = true;
     updateVoiceButton();
-    setVoiceStatus("正在聆聽，說完後放開麥克風。");
+    setVoiceStatus("正在聆聽，說完後放開麥克風。", "listening");
   } catch (error) {
     if (error instanceof DOMException && error.name === "InvalidStateError") {
-      setVoiceStatus("語音輸入正在啟動，請稍後再試。");
+      setVoiceStatus("語音輸入正在啟動，請稍後再試。", "listening");
       return;
     }
-    setVoiceStatus("無法啟動麥克風，請檢查權限或改用文字輸入。");
+    console.error("Could not start speech recognition.", error);
+    setVoiceStatus("無法啟動麥克風，請檢查權限或改用文字輸入。", "retry");
   }
 }
 
@@ -1239,7 +1524,10 @@ function stopVoiceInput() {
 }
 
 function setupSpeechRecognition() {
-  if (!speechRecognition) return;
+  if (!speechRecognition) {
+    setVoiceStatus("此瀏覽器不支援語音輸入，請直接打字。", "retry");
+    return;
+  }
 
   recognition = new speechRecognition();
   recognition.lang = "zh-TW";
@@ -1258,17 +1546,17 @@ function setupSpeechRecognition() {
     }
 
     input.value = [voicePrefix, transcript.trim()].filter(Boolean).join(" ");
-    setVoiceStatus("已轉成文字，可以檢查或修改後送出。");
+    setVoiceStatus("已轉成文字，可以檢查或修改後送出。", "complete");
   };
 
   recognition.onerror = (event) => {
     voiceHadError = true;
     if (event.error === "not-allowed" || event.error === "service-not-allowed") {
-      setVoiceStatus("麥克風未獲得許可，請檢查瀏覽器設定。");
+      setVoiceStatus("麥克風未獲得許可，請檢查瀏覽器設定。", "retry");
     } else if (event.error === "no-speech") {
-      setVoiceStatus("沒有聽到語音，再試一次或直接打字。");
+      setVoiceStatus("沒有聽到語音，再試一次或直接打字。", "retry");
     } else {
-      setVoiceStatus("語音輸入暫時無法使用，請改用文字輸入。");
+      setVoiceStatus("語音輸入暫時無法使用，請改用文字輸入。", "retry");
     }
   };
 
@@ -1278,7 +1566,7 @@ function setupSpeechRecognition() {
     if (voiceHadError) return;
 
     if (voiceTranscript && Number.isFinite(voiceConfidence) && voiceConfidence < 0.5) {
-      setVoiceStatus("這段語音可能不太清楚，請選一個方向確認。");
+      setVoiceStatus("這段語音可能不太清楚，請選一個方向確認。", "retry");
       addAssistantMessage({
         text: "我可能沒有聽清楚。你想問食材保存，還是居家省電呢？",
         actions: [
@@ -1287,7 +1575,7 @@ function setupSpeechRecognition() {
         ],
       });
     } else if (voiceTranscript) {
-      setVoiceStatus("語音已轉成文字，可以檢查或修改後送出。");
+      setVoiceStatus("語音已轉成文字，可以檢查或修改後送出。", "complete");
     } else {
       setVoiceStatus("按住麥克風說話；聚焦後按 Enter 開關語音");
     }
@@ -1318,7 +1606,15 @@ document.getElementById("messageForm").addEventListener("submit", (event) => {
   addUserMessage(text);
   input.value = "";
   input.focus();
-  window.setTimeout(() => addAssistantMessage(getReply(text)), 320);
+  window.setTimeout(() => getReply(text).then(addAssistantMessage), 320);
+});
+
+document.querySelectorAll(".scenario-prompts button").forEach((button) => {
+  button.addEventListener("click", () => {
+    input.value = button.dataset.prompt;
+    input.focus();
+    document.getElementById("messageForm").requestSubmit();
+  });
 });
 
 const voicePointer = { id: null };
@@ -1349,25 +1645,124 @@ document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") stopVoiceInput();
 });
 
+function applyTextSize() {
+  document.body.style.setProperty("--chat-font-size", `${14 + textSize * 2}px`);
+}
+
+function saveAccessibilityPreferences() {
+  try {
+    window.localStorage.setItem(preferenceStorageKey, JSON.stringify({
+      textSize,
+      highContrast: document.body.classList.contains("high-contrast"),
+    }));
+    document.getElementById("accessibilityStatus").textContent = "顯示設定已儲存。";
+  } catch (error) {
+    console.error("Could not save accessibility preferences.", error);
+    document.getElementById("accessibilityStatus").textContent = "顯示設定無法儲存，請檢查瀏覽器儲存空間。";
+  }
+}
+
+function loadAccessibilityPreferences() {
+  try {
+    const serialized = window.localStorage.getItem(preferenceStorageKey);
+    if (!serialized) return;
+    const preferences = JSON.parse(serialized);
+    if (Number.isInteger(preferences.textSize) && preferences.textSize >= -1 && preferences.textSize <= 2) {
+      textSize = preferences.textSize;
+      applyTextSize();
+    }
+    if (typeof preferences.highContrast === "boolean") {
+      document.body.classList.toggle("high-contrast", preferences.highContrast);
+      document.getElementById("contrastToggle").setAttribute("aria-pressed", String(preferences.highContrast));
+    }
+  } catch (error) {
+    console.error("Could not load accessibility preferences.", error);
+    document.getElementById("accessibilityStatus").textContent = "顯示設定無法讀取，已使用預設值。";
+  }
+}
+
 document.getElementById("fontSmaller").addEventListener("click", () => {
   textSize = Math.max(-1, textSize - 1);
-  document.body.style.setProperty("--chat-font-size", `${14 + textSize * 2}px`);
+  applyTextSize();
+  saveAccessibilityPreferences();
 });
 
 document.getElementById("fontLarger").addEventListener("click", () => {
   textSize = Math.min(2, textSize + 1);
-  document.body.style.setProperty("--chat-font-size", `${14 + textSize * 2}px`);
+  applyTextSize();
+  saveAccessibilityPreferences();
 });
 
 document.getElementById("contrastToggle").addEventListener("click", (event) => {
   const button = event.currentTarget;
   const enabled = document.body.classList.toggle("high-contrast");
   button.setAttribute("aria-pressed", String(enabled));
+  saveAccessibilityPreferences();
+});
+
+document.getElementById("stopSpeaking").addEventListener("click", () => {
+  if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+  setVoiceStatus("已停止朗讀。", "idle");
+});
+
+function openWeeklyDrawer() {
+  const drawer = document.getElementById("weeklyDrawer");
+  updateWeeklyUI();
+  if (typeof drawer.showModal === "function") drawer.showModal();
+  else drawer.setAttribute("open", "");
+}
+
+document.getElementById("openWeekly").addEventListener("click", openWeeklyDrawer);
+document.getElementById("openWeeklyHeader").addEventListener("click", openWeeklyDrawer);
+document.getElementById("closeWeekly").addEventListener("click", () => {
+  const drawer = document.getElementById("weeklyDrawer");
+  if (typeof drawer.close === "function") drawer.close();
+  else drawer.removeAttribute("open");
+});
+document.getElementById("weeklyDrawer").addEventListener("click", (event) => {
+  if (event.target !== event.currentTarget) return;
+  const drawer = event.currentTarget;
+  if (typeof drawer.close === "function") drawer.close();
+  else drawer.removeAttribute("open");
+});
+
+function copyShareLink() {
+  copyText(window.location.href)
+    .then(() => {
+      document.getElementById("shareStatus").textContent = "連結已複製，分享給朋友一起問綠芽！";
+      document.getElementById("shareHeaderStatus").textContent = "連結已複製。";
+    })
+    .catch((error) => {
+      console.error("Could not copy the share link.", error);
+      document.getElementById("shareStatus").textContent = "無法複製連結，請手動複製網址列的網址。";
+      document.getElementById("shareHeaderStatus").textContent = "無法複製連結，請手動複製網址列的網址。";
+    });
+}
+
+document.getElementById("copyLink").addEventListener("click", copyShareLink);
+document.getElementById("copyLinkHeader").addEventListener("click", copyShareLink);
+
+document.getElementById("copyWeek").addEventListener("click", () => {
+  const summary = weeklyCardText();
+  if (!summary) {
+    if (!document.getElementById("weeklyStatus").textContent) {
+      document.getElementById("weeklyStatus").textContent = "本週紀錄無法讀取，請稍後再試。";
+    }
+    return;
+  }
+  copyText(summary)
+    .then(() => {
+      document.getElementById("weeklyStatus").textContent = "本週減碳小卡已複製，可以分享給朋友！";
+    })
+    .catch((error) => {
+      console.error("Could not copy the weekly action summary.", error);
+      document.getElementById("weeklyStatus").textContent = "無法複製小卡，請稍後再試。";
+    });
 });
 
 autoSpeakToggle.addEventListener("click", () => {
   if (!("speechSynthesis" in window) || !("SpeechSynthesisUtterance" in window)) {
-    setVoiceStatus("此瀏覽器不支援語音朗讀，可以繼續閱讀文字。");
+    setVoiceStatus("此瀏覽器不支援語音朗讀，可以繼續閱讀文字。", "retry");
     return;
   }
 
@@ -1383,3 +1778,5 @@ document.querySelectorAll(".message-row.assistant").forEach((row) => {
 });
 
 setupSpeechRecognition();
+loadAccessibilityPreferences();
+updateWeeklyUI();
